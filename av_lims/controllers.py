@@ -4,6 +4,7 @@ import json
 from contextvars import ContextVar
 
 import frappe
+from frappe.model.base_document import BaseDocument
 from frappe.model.document import Document
 from frappe.utils import get_datetime, getdate, now_datetime
 
@@ -114,7 +115,7 @@ def data_rows(doc, field, keys):
 
 def same_value(a, b):
     def clean(v):
-        if hasattr(v, "as_dict"):
+        if isinstance(v, BaseDocument):
             v = v.as_dict()
         if isinstance(v, (list, tuple)):
             return [clean(x) for x in v]
