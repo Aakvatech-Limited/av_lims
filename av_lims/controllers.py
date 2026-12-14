@@ -114,28 +114,38 @@ def data_rows(doc, field, keys):
 
 
 def same_value(a, b):
-    def clean(v):
-        if isinstance(v, BaseDocument):
-            v = v.as_dict()
-        if isinstance(v, (list, tuple)):
-            return [clean(x) for x in v]
-        if isinstance(v, dict):
-            return {
-                k: clean(x)
-                for k, x in v.items()
-                if k not in {"modified", "modified_by", "creation", "owner", "docstatus", "idx"}
-            }
-        return v
-
-    return digest(clean(a)) == digest(clean(b))
+    # Child rows carry framework metadata that is not laboratory evidence.
+    if isinstance(a, BaseDocument):
+        a = a.as_dict(convert_dates_to_str=True)
+    if isinstance(b, BaseDocument):
+        b = b.as_dict(convert_dates_to_str=True)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(same_value(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        ignored = {"modified", "modified_by", "creation", "owner", "docstatus", "idx"}
+        keys = a.keys() - ignored
+        return keys == b.keys() - ignored and all(same_value(a[k], b[k]) for k in keys)
+    return a == b
 
 
-def document_payload(doc):
-    return {
-        f.fieldname: doc.get(f.fieldname)
+def fields_unchanged(doc, old, fields):
+    return all(same_value(doc.get(field), old.get(field)) for field in fields)
+
+
+def business_fields(doc):
+    return [
+        f.fieldname
         for f in doc.meta.fields
         if f.fieldtype not in {"Section Break", "Column Break", "Tab Break", "HTML", "Button"}
-    }
+    ]
+
+
+def custody_event_unchanged(before, after):
+    return fields_unchanged(
+        after,
+        before,
+        ("event_time", "from_user", "to_user", "location", "acknowledged_by", "acknowledged_on", "remarks"),
+    )
 
 
 def has_action_role(role):
@@ -261,17 +271,16 @@ class LabDocument(Document):
                 if self.status != old.status:
                     require(authorized, "Use the authorized laboratory action to change status")
                 if old.status not in ("Draft", "Active", "Raw Complete"):
-                    before, after = document_payload(old), document_payload(self)
+                    fields = business_fields(self)
                     if authorized:
-                        before = {k: v for k, v in before.items() if k not in OUTPUT_FIELDS | {"status"}}
-                        after = {k: v for k, v in after.items() if k not in OUTPUT_FIELDS | {"status"}}
+                        fields = [f for f in fields if f not in OUTPUT_FIELDS | {"status"}]
                     require(
-                        same_value(after, before),
+                        fields_unchanged(self, old, fields),
                         "Final laboratory records are immutable; create a linked revision",
                     )
                 if old.status == "Raw Complete":
                     require(
-                        all(same_value(self.get(f), old.get(f)) for f in RAW_FIELDS),
+                        fields_unchanged(self, old, RAW_FIELDS),
                         "Completed raw evidence cannot be edited",
                     )
                 if old.status == "Active" and self.doctype == "Lab Chain of Custody":
@@ -305,7 +314,7 @@ class LabDocument(Document):
             for name, row in before.items():
                 if row.acknowledged_by:
                     require(
-                        name in after and same_value(row.as_dict(), after[name].as_dict()),
+                        name in after and custody_event_unchanged(row, after[name]),
                         "Acknowledged custody events are append-only",
                     )
             if not authorized:
@@ -401,7 +410,7 @@ class LabDocument(Document):
             old = self.get_doc_before_save()
             if old and old.receipt:
                 require(
-                    same_value(document_payload(self), document_payload(old))
+                    fields_unchanged(self, old, business_fields(self))
                     or (_ACTION.get() and _ACTION.get()[:2] == (self.doctype, self.name)),
                     "Received sample identity is locked; register a replacement or subsample",
                 )
@@ -412,7 +421,7 @@ class LabDocument(Document):
                 or frappe.db.exists("Lab Test Schedule", {"specimen": self.name})
             ):
                 require(
-                    same_value(document_payload(self), document_payload(old)),
+                    fields_unchanged(self, old, business_fields(self)),
                     "Planned specimen identity is locked",
                 )
         elif dt == "Lab Test Method Version":
